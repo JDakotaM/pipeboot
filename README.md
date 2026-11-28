@@ -35,3 +35,7 @@ sudo pipeboot --help            # show usage
 
 If an ISO isn't supported, pipeboot tells you and changes nothing. Write it to
 a USB stick instead.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
