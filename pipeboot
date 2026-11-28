@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# pipeboot - reboot straight into an ISO file using GRUB's loopback support.
+#
+#   sudo pipeboot /path/to/image.iso         reboot in 60 seconds
+#   sudo pipeboot /path/to/image.iso now     reboot immediately
+#   sudo pipeboot --cancel                   cancel a pending pipeboot
+#
+# How it works: pipeboot writes a one-shot menu entry to /boot/grub/pipeboot.cfg
+# and points GRUB's "next_entry" at it (grub-reboot). GRUB clears next_entry as
+# it boots, and the entry is only shown on that one boot, so the following boot
+# goes back to your normal default.
+
+set -euo pipefail
+
+ENTRY_ID="pipeboot"
+HOOK="/etc/grub.d/42_pipeboot"
+
+# Fedora, openSUSE and other RHEL-family distros name the tools grub2-*.
+GRUB=grub
+if ! command -v grub-reboot >/dev/null 2>&1 && command -v grub2-reboot >/dev/null 2>&1; then
+    GRUB=grub2
+fi
+
+die()  { echo "pipeboot: $*" >&2; exit 1; }
+info() { echo "pipeboot: $*"; }
+
+usage() {
+    cat <<EOF
+usage: sudo pipeboot <file.iso> [now]
+       sudo pipeboot --cancel
+
+Reboots into <file.iso> in 60 seconds, or right away with 'now'.
+EOF
+    exit "${1:-1}"
+}
+
+find_grub_dir() {
+    for d in /boot/grub /boot/grub2; do
+        [[ -f "$d/grub.cfg" ]] && { echo "$d"; return; }
+    done
+    die "no grub.cfg found in /boot/grub or /boot/grub2 (is GRUB your bootloader?)"
+}
+
+# Make grub.cfg source pipeboot.cfg. This runs once: it adds a grub.d hook and
+# regenerates grub.cfg the same way 'grub-mkconfig' normally would.
+ensure_hook() {
+    local grubdir=$1
+    grep -q 'pipeboot.cfg' "$grubdir/grub.cfg" && return 0
+    info "first run: adding pipeboot hook to GRUB config"
+    cat > "$HOOK" <<'EOF'
+#!/bin/sh
+# Added by pipeboot: sources the one-shot ISO entry if it exists.
+cat <<'GRUBEOF'
+if [ -f ${config_directory}/pipeboot.cfg ]; then
+  source ${config_directory}/pipeboot.cfg
+elif [ -z "${config_directory}" -a -f $prefix/pipeboot.cfg ]; then
+  source $prefix/pipeboot.cfg
+fi
+GRUBEOF
+EOF
+    chmod 755 "$HOOK"
+    ${GRUB}-mkconfig -o "$grubdir/grub.cfg" >/dev/null 2>&1 \
+        || die "${GRUB}-mkconfig failed; run '${GRUB}-mkconfig -o $grubdir/grub.cfg' to see why"
+    grep -q 'pipeboot.cfg' "$grubdir/grub.cfg" || die "hook was not picked up by grub-mkconfig"
+}
+
+cancel() {
+    local grubdir
+    grubdir=$(find_grub_dir)
+    shutdown -c 2>/dev/null || true
+    ${GRUB}-editenv "$grubdir/grubenv" unset next_entry 2>/dev/null || true
+    rm -f "$grubdir/pipeboot.cfg" "$grubdir/pipeboot-menu.cfg"
+    info "cancelled; the next boot will be normal"
+}
+
+# --- Reading the ISO's own boot menus -----------------------------------------
+# Both parsers print one line per boot entry: title<TAB>kernel<TAB>initrds<TAB>args
+# (paths are absolute inside the ISO; multiple initrds are space-separated).
+
+# isolinux / syslinux: LABEL, MENU LABEL, KERNEL/LINUX, INITRD, APPEND initrd=...
+ISOLINUX_AWK='
+function abs(p) { if (p == "" || substr(p,1,1) == "/") return p; return "/" dir "/" p }
+function flush(  n, arr, j, s) {
+    if (k != "") {
+        n = split(i, arr, ","); s = ""
+        for (j = 1; j <= n; j++) if (arr[j] != "") s = s (s ? " " : "") abs(arr[j])
+        print t "\t" abs(k) "\t" s "\t" a
+    }
+    k = i = a = t = ""
+}
+{ sub(/\r$/, ""); kw = tolower($1) }
+kw == "label" { flush(); t = $0; sub(/^[ \t]*[^ \t]+[ \t]*/, "", t); next }
+kw == "menu" && tolower($2) == "label" { t = $0; sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]*/, "", t); gsub(/\^/, "", t); next }
+kw == "kernel" || kw == "linux" { k = $2; next }
+kw == "initrd" { i = $2; next }
+kw == "append" {
+    for (f = 2; f <= NF; f++) {
+        if ($f ~ /^initrd=/) i = substr($f, 8)
+        else if ($f !~ /[$\047"]/) a = a (a ? " " : "") $f
+    }
+    next
+}
+END { flush() }'
+
+# GRUB: menuentry "title" { linux ... ; initrd ... }, with "\" line continuations.
+GRUB_AWK='
+function strip(p) { sub(/^\([^)]*\)/, "", p); if (p != "" && substr(p,1,1) != "/") p = "/" p; return p }
+function flush() { if (k != "") print t "\t" k "\t" i "\t" a; k = i = a = t = "" }
+{ sub(/\r$/, "") }
+/\\$/ { sub(/\\$/, ""); buf = buf $0 " "; next }
+{ $0 = buf $0; buf = "" }
+$1 == "menuentry" {
+    flush(); t = $0
+    if (match(t, /"[^"]*"|\047[^\047]*\047/)) t = substr(t, RSTART + 1, RLENGTH - 2); else t = $2
+    next
+}
+$1 ~ /^(linux|linuxefi|linux16)$/ {
+    k = strip($2); a = ""
+    for (f = 3; f <= NF; f++) { x = $f; gsub(/["\047]/, "", x); if (x !~ /\$/) a = a (a ? " " : "") x }
+    next
+}
+$1 ~ /^(initrd|initrdefi|initrd16)$/ { i = ""; for (f = 2; f <= NF; f++) i = i (i ? " " : "") strip($f); next }
+END { flush() }'
+
+# Kernel options that tell each kind of live system to find its ISO as a file.
+# Prints nothing (and fails) if the live system isn't one pipeboot knows.
+loop_args() {
+    local args=" $1 " kernel=$2 relpath=$3 uuid=$4
+    case $args in
+        # dracut (Void, Fedora, openSUSE, Gentoo, Mageia, ...) and Ubuntu's casper
+        *" root=live:"*|*" rd.live.image "*|*" boot=casper "*)
+            echo "iso-scan/filename=$relpath" ;;
+        # Debian live-boot (Debian live, Kali, Parrot, Tails, Devuan, ...)
+        *" boot=live "*)
+            echo "findiso=$relpath" ;;
+        # archiso / miso (Arch-based: EndeavourOS, CachyOS, Garuda, Manjaro, Artix, ...)
+        *" archisobasedir="*|*" archisolabel="*|*" archisosearchuuid="*|*" misobasedir="*|*" misolabel="*)
+            echo "img_dev=/dev/disk/by-uuid/$uuid img_loop=$relpath" ;;
+        # NixOS
+        *"/nix/store/"*)
+            echo "findiso=$relpath" ;;
+        *)
+            # Slax / Porteus
+            case $kernel in
+                */slax/*|*porteus*) echo "from=$relpath" ;;
+                *) return 1 ;;
+            esac ;;
+    esac
+}
+
+# Quote a kernel option for grub.cfg if it has anything beyond plain characters.
+gq() { if [[ $1 =~ ^[A-Za-z0-9_./:=,+@%-]+$ ]]; then printf '%s' "$1"; else printf "'%s'" "$1"; fi; }
+
+# Turn the ISO's own boot entries into a GRUB menu that boots it from a file.
+build_generic_menu() {
+    local iso=$1 relpath=$2 uuid=$3 listing=$4 out=$5
+    local raw f title kernel initrds args extra entries="" count=0 seen=" " p tok skipped=""
+
+    # Prefer GRUB entries (what the distro uses on UEFI); fall back to isolinux.
+    for pass in grub isolinux; do
+        raw=""
+        while IFS= read -r f; do
+            [[ -n $f ]] || continue
+            if [[ $pass == grub ]]; then
+                raw+=$(bsdtar -xOf "$iso" "$f" 2>/dev/null | awk "$GRUB_AWK")$'\n'
+            else
+                raw+=$(bsdtar -xOf "$iso" "$f" 2>/dev/null | awk -v dir="${f%/*}" "$ISOLINUX_AWK")$'\n'
+            fi
+        done < <(if [[ $pass == grub ]]; then
+                     grep -iE '^(boot/grub|grub|efi/boot|boot/grub2)/[^/]*\.cfg$' <<<"$listing" | grep -v 'loopback.cfg$'
+                 else
+                     grep -iE '(^|/)(isolinux|syslinux)/[^/]*\.cfg$' <<<"$listing"
+                 fi)
+
+        while IFS=$'\t' read -r title kernel initrds args; do
+            [[ -n $kernel && -n $initrds ]] || continue
+            [[ $kernel$initrds == *'$'* ]] && continue
+            [[ ${kernel,,} =~ (memtest|\.c32$|hdt|ipxe) ]] && continue
+            grep -qxF "${kernel#/}" <<<"$listing" || continue
+            for p in $initrds; do grep -qxF "${p#/}" <<<"$listing" || continue 2; done
+            # skip exact duplicates
+            [[ $seen == *" ${kernel}|${initrds}|${args} "* ]] && continue
+            seen+="${kernel}|${initrds}|${args} "
+            if ! extra=$(loop_args "$args" "$kernel" "$relpath" "$uuid"); then
+                skipped+="  $kernel $args"$'\n'
+                continue
+            fi
+
+            title=${title//\'/}
+            [[ -n $title ]] || title=$(basename "$kernel")
+            entries+="menuentry '${title}' {"$'\n'"  set gfxpayload=keep"$'\n'"  linux (loop)$kernel"
+            for tok in $args $extra; do entries+=" $(gq "$tok")"; done
+            entries+=$'\n'"  initrd"
+            for p in $initrds; do entries+=" (loop)$p"; done
+            entries+=$'\n'"}"$'\n'
+            count=$((count + 1))
+        done <<<"$raw"
+
+        [[ $count -gt 0 ]] && break
+    done
+
+    if [[ $count -eq 0 ]]; then
+        if [[ -n $skipped ]]; then
+            die "found boot entries in this ISO, but pipeboot doesn't know how to tell its live system to boot from a file:
+$skipped
+Write it to a USB stick (or a Ventoy drive) instead."
+        fi
+        die "couldn't find any Linux boot entries in this ISO.
+Write it to a USB stick (or a Ventoy drive) instead."
+    fi
+
+    {
+        echo "# Written by pipeboot: boot entries from $(basename "$iso")"
+        echo "set default=0"
+        echo "set timeout=10"
+        printf '%s' "$entries"
+    } > "$out"
+}
+
+# Write the commands for the pipeboot menu entry (after the ISO is attached as
+# (loop)). May also write a second menu file next to pipeboot.cfg.
+build_boot_commands() {
+    local iso=$1 relpath=$2 uuid=$3 listing=$4 grubdir=$5
+
+    # Best case: the ISO provides its own loopback.cfg (Arch, Ubuntu, Debian
+    # live, Mint, Pop!_OS, Manjaro, and many others).
+    if grep -qx 'boot/grub/loopback.cfg' <<<"$listing"; then
+        rm -f "$grubdir/pipeboot-menu.cfg"
+        echo "  set root=(loop)"
+        echo "  configfile /boot/grub/loopback.cfg"
+        return
+    fi
+
+    # Otherwise, build our own menu from the ISO's boot entries.
+    [[ $relpath == *[[:space:]]* ]] \
+        && die "this ISO needs its path passed to the kernel, which can't contain spaces; rename or move it"
+    build_generic_menu "$iso" "$relpath" "$uuid" "$listing" "$grubdir/pipeboot-menu.cfg.tmp"
+    mv "$grubdir/pipeboot-menu.cfg.tmp" "$grubdir/pipeboot-menu.cfg"
+    echo "  if [ -n \"\${config_directory}\" ]; then"
+    echo "    configfile \"\${config_directory}/pipeboot-menu.cfg\""
+    echo "  else"
+    echo "    configfile \"\$prefix/pipeboot-menu.cfg\""
+    echo "  fi"
+}
+
+main() {
+    [[ $# -ge 1 ]] || usage
+    case $1 in
+        -h|--help) usage 0 ;;
+        --cancel)  [[ $EUID -eq 0 ]] || die "must be run as root (sudo pipeboot --cancel)"; cancel; exit 0 ;;
+    esac
+    [[ $# -le 2 ]] || usage
+    local when="+1"
+    if [[ $# -eq 2 ]]; then
+        [[ $2 == now ]] || usage
+        when="now"
+    fi
+
+    [[ $EUID -eq 0 ]] || die "must be run as root (sudo pipeboot ...)"
+    for cmd in ${GRUB}-reboot ${GRUB}-mkconfig ${GRUB}-probe ${GRUB}-mkrelpath ${GRUB}-editenv bsdtar blkid shutdown; do
+        command -v "$cmd" >/dev/null || die "missing required command: $cmd"
+    done
+
+    local iso
+    iso=$(realpath -e -- "$1" 2>/dev/null) || die "no such file: $1"
+    [[ -f $iso ]] || die "not a regular file: $iso"
+    [[ $(blkid -o value -s TYPE "$iso" 2>/dev/null) =~ ^(iso9660|udf)$ ]] \
+        || die "$iso doesn't look like a bootable ISO image"
+    [[ $iso == *[\'\"\\\$]* ]] && die "ISO path can't contain quotes, backslashes or '\$'; rename or move it"
+
+    # GRUB has to be able to read the file where it lives.
+    local fs partmap abstraction uuid relpath
+    fs=$(${GRUB}-probe --target=fs "$iso" 2>/dev/null) || die "GRUB can't read the filesystem holding $iso"
+    uuid=$(${GRUB}-probe --target=fs_uuid "$iso" 2>/dev/null) || die "couldn't get the filesystem UUID for $iso"
+    partmap=$(${GRUB}-probe --target=partmap "$iso" 2>/dev/null || true)
+    abstraction=$(${GRUB}-probe --target=abstraction "$iso" 2>/dev/null || true)
+    [[ $abstraction == *cryptodisk* || $abstraction == *luks* ]] \
+        && die "$iso is on an encrypted volume GRUB can't unlock; move it to an unencrypted partition"
+    relpath=$(${GRUB}-mkrelpath "$iso")
+
+    local grubdir
+    grubdir=$(find_grub_dir)
+
+    # GRUB clears next_entry by writing grubenv at boot. It can't write it on
+    # btrfs/zfs/LVM/RAID, which would make every boot go to the ISO, so stop here.
+    local bootfs bootabs
+    bootfs=$(${GRUB}-probe --target=fs "$grubdir" 2>/dev/null || echo unknown)
+    bootabs=$(${GRUB}-probe --target=abstraction "$grubdir" 2>/dev/null || true)
+    if [[ $bootfs =~ ^(btrfs|zfs)$ || -n $bootabs ]]; then
+        die "GRUB can't write its environment on $grubdir ($bootfs${bootabs:+ / $bootabs}), so a one-time boot isn't safe here"
+    fi
+
+    local listing
+    listing=$(bsdtar -tf "$iso" 2>/dev/null | sed 's|^\./||') || die "couldn't read the contents of $iso"
+
+    local body
+    body=$(build_boot_commands "$iso" "$relpath" "$uuid" "$listing" "$grubdir")
+
+    ensure_hook "$grubdir"
+
+    local mods="loopback iso9660 udf $fs" m
+    for m in $partmap; do mods+=" part_$m"; done
+    for m in $abstraction; do mods+=" $m"; done
+
+    local name
+    name=$(basename "$iso")
+    {
+        echo "# Written by pipeboot. Only shown on the one boot it was scheduled for."
+        echo "if [ \"\${boot_once}\" = true -a \"\${default}\" = $ENTRY_ID ]; then"
+        echo "menuentry 'pipeboot: ${name//\'/}' --id $ENTRY_ID {"
+        for m in $mods; do echo "  insmod $m"; done
+        echo "  search --no-floppy --fs-uuid --set=isopart $uuid"
+        echo "  set iso_path='$relpath'"
+        echo "  export iso_path"
+        echo "  loopback loop \"(\${isopart})\${iso_path}\""
+        echo "$body"
+        echo "}"
+        echo "fi"
+    } > "$grubdir/pipeboot.cfg.tmp"
+    mv "$grubdir/pipeboot.cfg.tmp" "$grubdir/pipeboot.cfg"
+
+    ${GRUB}-reboot "$ENTRY_ID" || die "${GRUB}-reboot failed"
+
+    if [[ $when == now ]]; then
+        info "rebooting into $name now"
+        sync
+        systemctl reboot 2>/dev/null || shutdown -r now
+    else
+        shutdown -r +1 "pipeboot: rebooting into $name" >/dev/null 2>&1 || shutdown -r +1
+        info "rebooting into $name in 60 seconds (cancel with: sudo pipeboot --cancel)"
+    fi
+}
+
+main "$@"
